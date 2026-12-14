@@ -63,8 +63,8 @@ async function handleAlipayAuthorize(request, env) {
   const target = new URL(ALIPAY_AUTHORIZE_URL);
   target.searchParams.set('app_id', env.ALIPAY_APP_ID);
   target.searchParams.set('scope', 'auth_user');
-  target.searchParams.set('redirect_uri', redirectUri);
   target.searchParams.set('state', state);
+  target.searchParams.set('redirect_uri', redirectUri);
   return Response.redirect(target.toString(), 302);
 }
 
@@ -84,20 +84,27 @@ async function handleAlipayExchange(request, env) {
     return jsonResponse({ ok: false, error: 'invalid_auth_code' }, 400);
   }
   const { getAlipayUserInfo } = await import('../../alipay-login-functions.js');
-  const identity = await getAlipayUserInfo(authCode, env);
-  if (!identity || identity.error || identity.isMock) {
-    return jsonResponse({ ok: false, error: 'alipay_identity_exchange_failed' }, 401);
+  let identity;
+  try {
+    identity = await getAlipayUserInfo(authCode, env);
+  } catch (error) {
+    console.error('Alipay bridge identity exchange failed with exception:', error?.message || 'unknown');
+    return jsonResponse({ ok: false, error: 'alipay_identity_exchange_failed' }, 502);
   }
   const subject = String(
-    identity.provider_subject
-      || identity.providerSubject
-      || identity.open_id
-      || identity.openId
-      || identity.user_id
-      || identity.userId
-      || identity.alipay_user_id
+    identity?.provider_subject
+      || identity?.providerSubject
+      || identity?.open_id
+      || identity?.openId
+      || identity?.user_id
+      || identity?.userId
+      || identity?.alipay_user_id
       || '',
   ).trim();
+  const hasFatalError = Boolean(identity?.error) && !(identity?.partial && subject);
+  if (!identity || identity.isMock || hasFatalError) {
+    return jsonResponse({ ok: false, error: 'alipay_identity_exchange_failed' }, 401);
+  }
   if (!subject) {
     return jsonResponse({ ok: false, error: 'alipay_subject_missing' }, 502);
   }

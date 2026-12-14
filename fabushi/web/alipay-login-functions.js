@@ -5,9 +5,18 @@ import { importPrivateKey, importPublicKey, generateSign, verifySign } from './a
 import { calculateTrialEndDate } from './stripe-config.js';
 import { generateUserNo } from './src/services/external-numbers.js';
 import { serializeAccountUser } from './src/contracts/account-user.js';
+import { routePlatformGateway } from './src/routes/platform-gateway-routes.js';
 
 const DEFAULT_WORKER_URL = 'https://api.ombhrum.com';
 const DEFAULT_WEB_APP_URL = 'https://ombhrum.com';
+
+function formatAlipayTimestamp(nowMs = Date.now()) {
+  // Alipay OpenAPI requires GMT+8 (`Asia/Shanghai`) `YYYY-MM-DD HH:mm:ss` with 00..23 hours.
+  return new Date(nowMs + 8 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 19)
+    .replace('T', ' ');
+}
 
 function trimTrailingSlash(value) {
   return String(value || '').replace(/\/+$/, '');
@@ -102,7 +111,7 @@ async function generateAlipayLoginUrl(env, platform) {
     const alipayRedirectUrl = getAlipayOAuthRedirectUrl(env, callbackType);
     const redirectUri = encodeURIComponent(alipayRedirectUrl);
 
-    const authUrl = `https://openauth.alipay.com/oauth2/publicAppAuthorize.htm?app_id=${appId}&scope=auth_user&redirect_uri=${redirectUri}&state=${state}`;
+    const authUrl = `https://openauth.alipay.com/oauth2/publicAppAuthorize.htm?app_id=${appId}&scope=auth_user&state=${encodeURIComponent(state)}&redirect_uri=${redirectUri}`;
 
     // 存储state用于验证，macOS应用需要特殊标记
     if (env.DB) {
@@ -189,17 +198,21 @@ async function getAlipayUserInfo(authCode, env) {
     // 第一步：使用auth_code换取access_token和user_id
     console.log('开始调用支付宝API获取access_token...');
 
-    // 检查授权码是否已使用过（防止重复调用）
+    // 检查授权码是否已使用过（防止重复调用；KV 异常不阻断主登录流程）
     if (env.USERS_KV) {
-      const usedAuthCode = await env.USERS_KV.get(`used_auth_code:${authCode}`);
-      if (usedAuthCode) {
-        console.error('支付宝授权码已被使用');
-        return {
-          error: true,
-          code: 'CODE_REUSED',
-          message: '支付宝授权失败: 授权码已被使用，请重新登录',
-          details: { reason: 'auth_code_already_used' }
-        };
+      try {
+        const usedAuthCode = await env.USERS_KV.get(`used_auth_code:${authCode}`);
+        if (usedAuthCode) {
+          console.error('支付宝授权码已被使用');
+          return {
+            error: true,
+            code: 'CODE_REUSED',
+            message: '支付宝授权失败: 授权码已被使用，请重新登录',
+            details: { reason: 'auth_code_already_used' }
+          };
+        }
+      } catch (kvReadError) {
+        console.warn('读取支付宝授权码防重放缓存失败，继续校验:', kvReadError?.message || kvReadError);
       }
     }
 
@@ -233,14 +246,26 @@ async function getAlipayUserInfo(authCode, env) {
       };
     }
 
-    // 成功获取token后，标记授权码为已使用
+    // 成功获取token后，标记授权码为已使用（KV 写入配额受限时降级告警，不阻断登录）
     if (env.USERS_KV) {
-      await env.USERS_KV.put(`used_auth_code:${authCode}`, '1', { expirationTtl: 3600 }); // 1小时内不能重复使用
-      console.log('支付宝授权码已标记为已使用');
+      try {
+        await env.USERS_KV.put(`used_auth_code:${authCode}`, '1', { expirationTtl: 3600 }); // 1小时内不能重复使用
+        console.log('支付宝授权码已标记为已使用');
+      } catch (kvWriteError) {
+        console.warn('写入支付宝授权码防重放缓存失败，继续登录:', kvWriteError?.message || kvWriteError);
+      }
     }
 
     const { access_token, user_id, alipay_user_id, open_id } = tokenResult;
     const subject = getAlipayProviderSubject(tokenResult);
+    if (!subject.value) {
+      console.error('支付宝 access_token 响应缺少用户标识');
+      return {
+        error: true,
+        code: 'SUBJECT_MISSING',
+        message: '支付宝授权失败: 缺少用户标识',
+      };
+    }
     console.log('成功获取access_token和支付宝身份:', {
       hasAccessToken: !!access_token,
       providerSubjectType: subject.type,
@@ -249,13 +274,26 @@ async function getAlipayUserInfo(authCode, env) {
       hasDeprecatedAlipayUserId: !!alipay_user_id
     });
 
-    // 第二步：使用access_token获取用户详细信息
+    // 第二步：使用access_token获取用户详细信息（最佳努力：失败时保留已验证的支付宝身份）
     console.log('开始获取用户详细信息...');
-    const userInfoResult = await getUserInfoWithToken(access_token, env);
+    let userInfoResult = null;
+    try {
+      userInfoResult = await getUserInfoWithToken(access_token, env);
+    } catch (userInfoErr) {
+      console.warn('获取支付宝扩展资料异常，降级使用基础身份:', userInfoErr?.message || userInfoErr);
+      userInfoResult = {
+        code: 'USER_INFO_EXCEPTION',
+        msg: userInfoErr?.message || 'user info fetch failed',
+      };
+    }
 
     if (!userInfoResult || userInfoResult.code !== '10000') {
-      console.error('获取用户信息失败:', userInfoResult);
-      // 如果获取用户信息失败，但至少返回了基本的user_id信息
+      console.warn('获取支付宝扩展用户信息未返回 10000，使用基础已验证身份:', {
+        code: userInfoResult?.code || null,
+        subCode: userInfoResult?.sub_code || null,
+      });
+      // 如果获取可选用户信息失败，但 alipay.system.oauth.token 已验证真实主体，
+      // 保留 partial: true 且不设置致命 error，避免上游桥接误判为认证失败。
       return {
         user_id: subject.value,
         provider_subject: subject.value,
@@ -269,10 +307,10 @@ async function getAlipayUserInfo(authCode, env) {
         city: userInfoResult?.city || '',
         gender: userInfoResult?.gender || 'M',
         partial: true, // 标记这是部分信息
-        error: userInfoResult?.code !== '10000' ? {
-          code: userInfoResult?.code,
-          message: userInfoResult?.msg || userInfoResult?.sub_msg,
-          details: userInfoResult
+        userInfoError: userInfoResult?.code !== '10000' ? {
+          code: userInfoResult?.code || null,
+          sub_code: userInfoResult?.sub_code || null,
+          message: userInfoResult?.msg || userInfoResult?.sub_msg || null,
         } : null
       };
     }
@@ -929,19 +967,65 @@ async function handleAlipayCallback(request, env) {
     const url = new URL(request.url);
     const brokerState = url.searchParams.get('state') || '';
     if (/^fbs_[a-f0-9]{32}$/i.test(brokerState)) {
-      const returnBase = String(env.AUTH_PROVIDER_BRIDGE_RETURN_BASE || '').replace(/\/+$/, '');
-      if (!returnBase) {
-        return jsonResponse({ error: 'Fabushi browser auth return is not configured' }, 503);
-      }
-      const target = new URL('/api/auth/oauth/callback', returnBase);
-      target.searchParams.set('state', brokerState);
-      const authCode = url.searchParams.get('auth_code');
+      const forwardedUrl = new URL('/api/auth/oauth/callback', url.origin);
+      forwardedUrl.searchParams.set('state', brokerState);
+      const authCode = url.searchParams.get('auth_code') || url.searchParams.get('code');
       const error = url.searchParams.get('error');
-      if (authCode) target.searchParams.set('auth_code', authCode);
-      if (error) target.searchParams.set('error', error);
       const errorDescription = url.searchParams.get('error_description');
-      if (errorDescription) target.searchParams.set('error_description', errorDescription);
-      return Response.redirect(target.toString(), 302);
+      if (authCode) forwardedUrl.searchParams.set('auth_code', authCode);
+      if (error) forwardedUrl.searchParams.set('error', error);
+      if (errorDescription) forwardedUrl.searchParams.set('error_description', errorDescription);
+
+      // Prefer internal Cloudflare Service Binding so mainland China mobile browsers
+      // receive the result page directly from api.ombhrum.com with zero 302 redirect
+      // to GFW-blocked *.workers.dev.
+      if (env.MAHAYANA_PLATFORM && typeof env.MAHAYANA_PLATFORM.fetch === 'function') {
+        const forwardedRequest = new Request(forwardedUrl.toString(), {
+          method: 'GET',
+          headers: request.headers,
+        });
+        const response = await routePlatformGateway({
+          pathname: '/api/auth/oauth/callback',
+          request: forwardedRequest,
+          env,
+        });
+        if (response) return response;
+      }
+
+      const returnBase = String(env.AUTH_PROVIDER_BRIDGE_RETURN_BASE || '').replace(/\/+$/, '');
+      if (returnBase) {
+        const target = new URL('/api/auth/oauth/callback', returnBase);
+        target.search = forwardedUrl.search;
+        // Never send a browser-visible 302 to *.workers.dev; proxy server-side at the edge instead.
+        if (target.hostname.endsWith('.workers.dev')) {
+          const upstream = await fetch(target.toString(), {
+            method: 'GET',
+            headers: request.headers,
+            redirect: 'manual',
+          });
+          const headers = new Headers(upstream.headers);
+          headers.set('X-Fabushi-Control-Plane', 'mahayana-platform');
+          return new Response(upstream.body, {
+            status: upstream.status,
+            statusText: upstream.statusText,
+            headers,
+          });
+        }
+        return Response.redirect(target.toString(), 302);
+      }
+
+      const fallbackRequest = new Request(forwardedUrl.toString(), {
+        method: 'GET',
+        headers: request.headers,
+      });
+      const fallbackResponse = await routePlatformGateway({
+        pathname: '/api/auth/oauth/callback',
+        request: fallbackRequest,
+        env,
+      });
+      if (fallbackResponse) return fallbackResponse;
+
+      return jsonResponse({ error: 'Fabushi browser auth return is not configured' }, 503);
     }
     const authCode = url.searchParams.get('auth_code');
     const state = url.searchParams.get('state');
@@ -1197,16 +1281,7 @@ async function getAccessToken(authCode, env) {
     }
 
     // 构建请求参数
-    const timestamp = new Date().toLocaleString('zh-CN', {
-      timeZone: 'Asia/Shanghai',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false
-    }).replace(/\//g, '-');
+    const timestamp = formatAlipayTimestamp();
     const params = {
       app_id: appId,
       method: 'alipay.system.oauth.token',
@@ -1319,16 +1394,7 @@ async function getUserInfoWithToken(accessToken, env) {
     const appId = env.ALIPAY_APP_ID;
     const privateKey = env.ALIPAY_PRIVATE_KEY;
 
-    const timestamp = new Date().toLocaleString('zh-CN', {
-      timeZone: 'Asia/Shanghai',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false
-    }).replace(/\//g, '-');
+    const timestamp = formatAlipayTimestamp();
     const params = {
       app_id: appId,
       method: 'alipay.user.info.share',
